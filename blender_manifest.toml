@@ -1,0 +1,13 @@
+schema_version = "1.0.0"
+id = "beamng_collada_pbr"
+version = "1.0.0"
+name = "BeamNG Collada (.dae) + PBR"
+tagline = "Import and export Collada .dae with Collections and BeamNG PBR materials"
+maintainer = "Possumpp"
+type = "add-on"
+tags = ["Import-Export"]
+blender_version_min = "5.0.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Import and export .dae files and load local vehicle textures"
