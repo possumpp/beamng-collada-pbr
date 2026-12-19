@@ -1,12 +1,19 @@
 import json
 import math
 import os
+import shutil
 import xml.etree.ElementTree as ET
 import zipfile
 
 import bmesh
 import bpy
-from bpy.props import BoolProperty, FloatProperty, StringProperty
+from bpy.props import (
+    BoolProperty,
+    EnumProperty,
+    FloatProperty,
+    FloatVectorProperty,
+    StringProperty,
+)
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 from mathutils import Matrix, Vector
 
@@ -59,6 +66,262 @@ class BeamNGSceneSettings(bpy.types.PropertyGroup):
         name="Vehicle Prefix",
         description="Internal vehicle prefix used for mesh and material naming (e.g. cypher)",
         default="cypher",
+    )
+    copy_textures_on_export: BoolProperty(
+        name="Bundle Textures into Project Folder",
+        description="Copy linked PNG/DDS textures into the Project Base Folder when generating main.materials.json",
+        default=True,
+    )
+
+
+LIGHT_FUNCTION_PRESETS = {
+    "lowbeam": {
+        "light_type": "SPOTLIGHT",
+        "light_color": (1.0, 0.96, 0.90),
+        "intensity": 4.5,
+        "light_range": 45.0,
+        "inner_angle": 35.0,
+        "outer_angle": 75.0,
+        "emit_spotlight": True,
+    },
+    "highbeam": {
+        "light_type": "SPOTLIGHT",
+        "light_color": (1.0, 0.98, 0.95),
+        "intensity": 8.0,
+        "light_range": 95.0,
+        "inner_angle": 22.0,
+        "outer_angle": 48.0,
+        "emit_spotlight": True,
+    },
+    "signal_L": {
+        "light_type": "POINTLIGHT",
+        "light_color": (1.0, 0.45, 0.02),
+        "intensity": 1.2,
+        "light_range": 3.5,
+        "inner_angle": 60.0,
+        "outer_angle": 120.0,
+        "emit_spotlight": False,
+    },
+    "signal_R": {
+        "light_type": "POINTLIGHT",
+        "light_color": (1.0, 0.45, 0.02),
+        "intensity": 1.2,
+        "light_range": 3.5,
+        "inner_angle": 60.0,
+        "outer_angle": 120.0,
+        "emit_spotlight": False,
+    },
+    "brake": {
+        "light_type": "POINTLIGHT",
+        "light_color": (1.0, 0.04, 0.02),
+        "intensity": 1.8,
+        "light_range": 5.0,
+        "inner_angle": 60.0,
+        "outer_angle": 120.0,
+        "emit_spotlight": False,
+    },
+    "reverse": {
+        "light_type": "SPOTLIGHT",
+        "light_color": (0.95, 0.97, 1.0),
+        "intensity": 2.5,
+        "light_range": 12.0,
+        "inner_angle": 45.0,
+        "outer_angle": 95.0,
+        "emit_spotlight": True,
+    },
+    "running": {
+        "light_type": "POINTLIGHT",
+        "light_color": (1.0, 0.97, 0.92),
+        "intensity": 1.0,
+        "light_range": 3.0,
+        "inner_angle": 60.0,
+        "outer_angle": 120.0,
+        "emit_spotlight": False,
+    },
+    "dome": {
+        "light_type": "POINTLIGHT",
+        "light_color": (1.0, 0.88, 0.72),
+        "intensity": 0.8,
+        "light_range": 2.2,
+        "inner_angle": 80.0,
+        "outer_angle": 140.0,
+        "emit_spotlight": False,
+    },
+        "brake_signal_L": {
+        "light_type": "POINTLIGHT",
+        "light_color": (1.0, 0.04, 0.02),
+        "intensity": 1.8,
+        "light_range": 5.0,
+        "inner_angle": 60.0,
+        "outer_angle": 120.0,
+        "emit_spotlight": False,
+    },
+    "brake_signal_R": {
+        "light_type": "POINTLIGHT",
+        "light_color": (1.0, 0.04, 0.02),
+        "intensity": 1.8,
+        "light_range": 5.0,
+        "inner_angle": 60.0,
+        "outer_angle": 120.0,
+        "emit_spotlight": False,
+    },
+    "running_signal_L": {
+        "light_type": "POINTLIGHT",
+        "light_color": (1.0, 0.97, 0.92),
+        "signal_color": (1.0, 0.45, 0.02),
+        "intensity": 1.2,
+        "light_range": 3.5,
+        "inner_angle": 60.0,
+        "outer_angle": 120.0,
+        "emit_spotlight": False,
+    },
+    "running_signal_R": {
+        "light_type": "POINTLIGHT",
+        "light_color": (1.0, 0.97, 0.92),
+        "signal_color": (1.0, 0.45, 0.02),
+        "intensity": 1.2,
+        "light_range": 3.5,
+        "inner_angle": 60.0,
+        "outer_angle": 120.0,
+        "emit_spotlight": False,
+    },
+}
+
+
+def _sync_light_helper_obj(obj):
+    if obj is None or obj.type != "LIGHT" or not obj.beamng_light.is_beamng_light:
+        return
+    lp = obj.beamng_light
+    is_compound = lp.light_function in ("brake_signal_L", "brake_signal_R", "running_signal_L", "running_signal_R")
+    obj.data.type = "SPOT" if lp.light_type == "SPOTLIGHT" else "POINT"
+    obj.data.color = lp.signal_color if (is_compound and lp.preview_signal_state) else lp.light_color
+    obj.data.energy = (lp.intensity * 40.0) if lp.emit_spotlight else 0.0
+    if hasattr(obj.data, "use_custom_distance"):
+        obj.data.use_custom_distance = True
+        obj.data.cutoff_distance = lp.light_range
+    if obj.data.type == "SPOT":
+        obj.data.spot_size = math.radians(lp.outer_angle)
+        obj.data.spot_blend = max(0.05, min(1.0, 1.0 - (lp.inner_angle / max(lp.outer_angle, 1.0))))
+
+
+def _on_light_prop_update(self, context):
+    obj = getattr(self, "id_data", None) or getattr(context, "active_object", None)
+    _sync_light_helper_obj(obj)
+
+
+def _on_light_function_update(self, context):
+    if self.get("_applying_preset"):
+        return
+    preset = LIGHT_FUNCTION_PRESETS.get(self.light_function)
+    if preset:
+        self["_applying_preset"] = True
+        try:
+            self.light_type = preset["light_type"]
+            self.light_color = preset["light_color"]
+            if "signal_color" in preset:
+                self.signal_color = preset["signal_color"]
+            self.intensity = preset["intensity"]
+            self.light_range = preset["light_range"]
+            self.inner_angle = preset["inner_angle"]
+            self.outer_angle = preset["outer_angle"]
+            self.emit_spotlight = preset["emit_spotlight"]
+        finally:
+            self["_applying_preset"] = False
+    _on_light_prop_update(self, context)
+
+
+class BeamNGLightHelperProps(bpy.types.PropertyGroup):
+    is_beamng_light: BoolProperty(default=False)
+
+    light_function: EnumProperty(
+        name="Function",
+        description="BeamNG electrics signal that controls this light (auto-applies realistic beam presets)",
+        items=[
+            ("lowbeam", "Low Beam", "Low-beam headlight"),
+            ("highbeam", "High Beam", "High-beam headlight"),
+            ("signal_L", "Turn Signal Left", "Left turn indicator"),
+            ("signal_R", "Turn Signal Right", "Right turn indicator"),
+            ("brake", "Brake Light", "Brake light"),
+            ("reverse", "Reverse Light", "Reverse backup light"),
+            ("running", "Running / DRL", "Daytime running / parking light"),
+            ("dome", "Interior / Trunk / Door Light", "Interior cabin, trunk, or door courtesy light"),
+            ("brake_signal_L", "Brake + Turn Signal Left", "US-spec combined brake and left turn signal override"),
+            ("brake_signal_R", "Brake + Turn Signal Right", "US-spec combined brake and right turn signal override"),
+            ("running_signal_L", "Running / DRL + Signal Left", "Combined DRL/parking light with left turn signal override"),
+            ("running_signal_R", "Running / DRL + Signal Right", "Combined DRL/parking light with right turn signal override"),
+        ],
+        default="lowbeam",
+        update=_on_light_function_update,
+    )
+    emit_spotlight: BoolProperty(
+        name="Emit Spotlight / Ground Glow",
+        description="When checked, exports active SPOTLIGHT/POINTLIGHT to .jbeam; when unchecked, exports commented-out (//) line",
+        default=True,
+        update=_on_light_prop_update,
+    )
+    light_type: EnumProperty(
+        name="Beam Type",
+        items=[
+            ("SPOTLIGHT", "Spotlight (Directional Cone)", "Directional spotlight cone for headlights/reverse/puddle lamps"),
+            ("POINTLIGHT", "Point Light (Omni Glow)", "Omnidirectional glow for interior dome/trunk/marker lights"),
+        ],
+        default="SPOTLIGHT",
+        update=_on_light_prop_update,
+    )
+    light_color: FloatVectorProperty(
+        name="Primary / Steady Color",
+        subtype="COLOR",
+        size=3,
+        min=0.0,
+        max=1.0,
+        default=(1.0, 0.96, 0.90),
+        update=_on_light_prop_update,
+    )
+    signal_color: FloatVectorProperty(
+        name="Signal Override Color",
+        description="Secondary color used when turn signal is active (e.g. amber for DRL switchbacks)",
+        subtype="COLOR",
+        size=3,
+        min=0.0,
+        max=1.0,
+        default=(1.0, 0.45, 0.02),
+        update=_on_light_prop_update,
+    )
+    preview_signal_state: BoolProperty(
+        name="Preview Signal Color in Viewport",
+        description="Toggle between Primary/Steady color and Signal Override color in the 3D Viewport",
+        default=False,
+        update=_on_light_prop_update,
+    )
+    intensity: FloatProperty(
+        name="Intensity",
+        description="Light brightness in BeamNG units (1.0 - 15.0 typical)",
+        min=0.05,
+        max=100.0,
+        default=4.5,
+        update=_on_light_prop_update,
+    )
+    light_range: FloatProperty(
+        name="Range (m)",
+        description="Maximum throw distance in meters",
+        min=0.2,
+        max=250.0,
+        default=45.0,
+        update=_on_light_prop_update,
+    )
+    inner_angle: FloatProperty(
+        name="Inner Cone (deg)",
+        min=1.0,
+        max=170.0,
+        default=35.0,
+        update=_on_light_prop_update,
+    )
+    outer_angle: FloatProperty(
+        name="Outer Cone (deg)",
+        min=5.0,
+        max=179.0,
+        default=75.0,
+        update=_on_light_prop_update,
     )
 
 
@@ -312,7 +575,7 @@ def _find_material_def(mat_name, mat_defs):
     # Fallback for BeamNG glowMap sub-materials (e.g. *_headlights_signal_L -> *_lights)
     if any(k in clean_key for k in ("light", "signal", "brake", "reverse", "lowhigh", "drl", "lamp")):
         prefix = clean_key.split("_")[0]
-        for cand_key in (f"{prefix}_lights", f"{prefix}main"):
+        for cand_key in (f"{prefix}_lights", f"{prefix}_main"):
             if cand_key in mat_defs:
                 return mat_defs[cand_key]
         for k, v in mat_defs.items():
@@ -827,9 +1090,152 @@ class IMPORT_OT_beamng_collada(bpy.types.Operator, ImportHelper):
 # ---------------------------------------------------------------------------
 
 def _is_helper_object(obj):
-    if obj.get("beamng_helper"):
+    if obj.get("beamng_helper") or obj.beamng_light.is_beamng_light:
         return True
     return any(col.name == HELPER_COL_NAME for col in obj.users_collection)
+
+
+def _write_dae_file(context, filepath, use_selection=False, apply_modifiers=True, triangulate=True):
+    raw_objs = (
+        context.selected_objects
+        if use_selection
+        else [o for o in context.scene.objects if o.visible_get()]
+    )
+    objs = [o for o in raw_objs if o.type == "MESH" and not _is_helper_object(o)]
+    if not objs:
+        return []
+
+    collada = ET.Element("COLLADA", xmlns=EXPORT_COLLADA_NS, version="1.4.1")
+    asset = ET.SubElement(collada, "asset")
+    ET.SubElement(asset, "up_axis").text = "Z_UP"
+
+    lib_mats = ET.SubElement(collada, "library_materials")
+    lib_effs = ET.SubElement(collada, "library_effects")
+    lib_geos = ET.SubElement(collada, "library_geometries")
+    lib_scenes = ET.SubElement(collada, "library_visual_scenes")
+    vscene = ET.SubElement(lib_scenes, "visual_scene", id="Scene", name="Scene")
+
+    exported_mats = set()
+    depsgraph = context.evaluated_depsgraph_get()
+
+    for obj in objs:
+        eval_obj = obj.evaluated_get(depsgraph) if apply_modifiers else obj
+        me = eval_obj.to_mesh()
+        if me is None:
+            continue
+
+        if triangulate and any(len(p.vertices) > 3 for p in me.polygons):
+            bm = bmesh.new()
+            bm.from_mesh(me)
+            bmesh.ops.triangulate(bm, faces=bm.faces[:])
+            bm.to_mesh(me)
+            bm.free()
+
+        safe_id = "".join(c if c.isalnum() or c == "_" else "_" for c in obj.name)
+        geo_id = f"{safe_id}-mesh"
+        geo_el = ET.SubElement(lib_geos, "geometry", id=geo_id, name=obj.name)
+        mesh_el = ET.SubElement(geo_el, "mesh")
+
+        vcount = len(me.vertices)
+        pos_flat = [0.0] * (vcount * 3)
+        me.vertices.foreach_get("co", pos_flat)
+        pos_src_id = f"{geo_id}-positions"
+        pos_src = ET.SubElement(mesh_el, "source", id=pos_src_id)
+        ET.SubElement(pos_src, "float_array", id=f"{pos_src_id}-array", count=str(len(pos_flat))).text = (
+            " ".join(f"{x:.6f}" for x in pos_flat)
+        )
+        tc = ET.SubElement(pos_src, "technique_common")
+        acc = ET.SubElement(tc, "accessor", source=f"#{pos_src_id}-array", count=str(vcount), stride="3")
+        for param in ("X", "Y", "Z"):
+            ET.SubElement(acc, "param", name=param, type="float")
+
+        lcount = len(me.loops)
+        uv_sets = []
+        for uv_idx, uv_layer in enumerate(me.uv_layers):
+            uv_flat = [0.0] * (lcount * 2)
+            uv_layer.data.foreach_get("uv", uv_flat)
+            uv_src_id = f"{geo_id}-uv{uv_idx}"
+            uv_src = ET.SubElement(mesh_el, "source", id=uv_src_id)
+            ET.SubElement(uv_src, "float_array", id=f"{uv_src_id}-array", count=str(len(uv_flat))).text = (
+                " ".join(f"{x:.6f}" for x in uv_flat)
+            )
+            utc = ET.SubElement(uv_src, "technique_common")
+            uacc = ET.SubElement(utc, "accessor", source=f"#{uv_src_id}-array", count=str(lcount), stride="2")
+            ET.SubElement(uacc, "param", name="S", type="float")
+            ET.SubElement(uacc, "param", name="T", type="float")
+            uv_sets.append((uv_idx, uv_src_id))
+
+        norm_flat = [0.0] * (lcount * 3)
+        me.loops.foreach_get("normal", norm_flat)
+        norm_src_id = f"{geo_id}-normals"
+        norm_src = ET.SubElement(mesh_el, "source", id=norm_src_id)
+        ET.SubElement(norm_src, "float_array", id=f"{norm_src_id}-array", count=str(len(norm_flat))).text = (
+            " ".join(f"{x:.6f}" for x in norm_flat)
+        )
+        ntc = ET.SubElement(norm_src, "technique_common")
+        nacc = ET.SubElement(ntc, "accessor", source=f"#{norm_src_id}-array", count=str(lcount), stride="3")
+        for param in ("X", "Y", "Z"):
+            ET.SubElement(nacc, "param", name=param, type="float")
+
+        verts_id = f"{geo_id}-vertices"
+        verts_el = ET.SubElement(mesh_el, "vertices", id=verts_id)
+        ET.SubElement(verts_el, "input", semantic="POSITION", source=f"#{pos_src_id}")
+
+        slot_names = [m.name if m else "DefaultMaterial" for m in me.materials] or ["DefaultMaterial"]
+        for mname in slot_names:
+            if mname not in exported_mats:
+                exported_mats.add(mname)
+                eff_id = f"{mname}-effect"
+                ET.SubElement(lib_mats, "material", id=mname, name=mname).append(
+                    ET.Element("instance_effect", url=f"#{eff_id}")
+                )
+                eff = ET.SubElement(lib_effs, "effect", id=eff_id)
+                prof = ET.SubElement(eff, "profile_COMMON")
+                tech = ET.SubElement(prof, "technique", sid="common")
+                ET.SubElement(tech, "phong")
+
+        polys_by_slot = {i: [] for i in range(len(slot_names))}
+        for poly in me.polygons:
+            s = poly.material_index if poly.material_index < len(slot_names) else 0
+            polys_by_slot[s].append(poly)
+
+        for slot_idx, mname in enumerate(slot_names):
+            plist = polys_by_slot[slot_idx]
+            if not plist:
+                continue
+            tri_el = ET.SubElement(mesh_el, "triangles", material=mname, count=str(len(plist)))
+            ET.SubElement(tri_el, "input", semantic="VERTEX", source=f"#{verts_id}", offset="0")
+            ET.SubElement(tri_el, "input", semantic="NORMAL", source=f"#{norm_src_id}", offset="1")
+            for uv_idx, uv_src_id in uv_sets:
+                ET.SubElement(tri_el, "input", semantic="TEXCOORD", source=f"#{uv_src_id}", offset="2", set=str(uv_idx))
+            p_indices = []
+            for poly in plist:
+                for li in poly.loop_indices:
+                    v_idx = me.loops[li].vertex_index
+                    if uv_sets:
+                        p_indices.extend((v_idx, li, li))
+                    else:
+                        p_indices.extend((v_idx, li))
+            ET.SubElement(tri_el, "p").text = " ".join(str(x) for x in p_indices)
+
+        node_el = ET.SubElement(vscene, "node", id=safe_id, name=obj.name, type="NODE")
+        mw = obj.matrix_world
+        mat_vals = [mw[r][c] for r in range(4) for c in range(4)]
+        ET.SubElement(node_el, "matrix", sid="transform").text = " ".join(f"{x:.6f}" for x in mat_vals)
+        inst_geo = ET.SubElement(node_el, "instance_geometry", url=f"#{geo_id}", name=obj.name)
+        bind_mat = ET.SubElement(inst_geo, "bind_material")
+        tech_common = ET.SubElement(bind_mat, "technique_common")
+        for mname in slot_names:
+            ET.SubElement(tech_common, "instance_material", symbol=mname, target=f"#{mname}")
+
+        eval_obj.to_mesh_clear()
+
+    scene_el = ET.SubElement(collada, "scene")
+    ET.SubElement(scene_el, "instance_visual_scene", url="#Scene")
+    ET.indent(collada, space="  ")
+    os.makedirs(os.path.dirname(filepath), exist_ok=True)
+    ET.ElementTree(collada).write(filepath, encoding="utf-8", xml_declaration=True)
+    return objs
 
 
 class EXPORT_OT_beamng_collada(bpy.types.Operator, ExportHelper):
@@ -857,151 +1263,336 @@ class EXPORT_OT_beamng_collada(bpy.types.Operator, ExportHelper):
     )
 
     def execute(self, context):
-        raw_objs = (
-            context.selected_objects
-            if self.use_selection
-            else [o for o in context.scene.objects if o.visible_get()]
+        objs = _write_dae_file(
+            context,
+            self.filepath,
+            use_selection=self.use_selection,
+            apply_modifiers=self.apply_modifiers,
+            triangulate=self.triangulate,
         )
-        objs = [o for o in raw_objs if o.type == "MESH" and not _is_helper_object(o)]
         if not objs:
             self.report({"ERROR"}, "No exportable vehicle mesh objects found")
             return {"CANCELLED"}
-
-        collada = ET.Element("COLLADA", xmlns=EXPORT_COLLADA_NS, version="1.4.1")
-        asset = ET.SubElement(collada, "asset")
-        ET.SubElement(asset, "up_axis").text = "Z_UP"
-
-        lib_mats = ET.SubElement(collada, "library_materials")
-        lib_effs = ET.SubElement(collada, "library_effects")
-        lib_geos = ET.SubElement(collada, "library_geometries")
-        lib_scenes = ET.SubElement(collada, "library_visual_scenes")
-        vscene = ET.SubElement(lib_scenes, "visual_scene", id="Scene", name="Scene")
-
-        exported_mats = set()
-        depsgraph = context.evaluated_depsgraph_get()
-
-        for obj in objs:
-            eval_obj = obj.evaluated_get(depsgraph) if self.apply_modifiers else obj
-            me = eval_obj.to_mesh()
-            if me is None:
-                continue
-
-            if self.triangulate and any(len(p.vertices) > 3 for p in me.polygons):
-                bm = bmesh.new()
-                bm.from_mesh(me)
-                bmesh.ops.triangulate(bm, faces=bm.faces[:])
-                bm.to_mesh(me)
-                bm.free()
-
-            safe_id = "".join(c if c.isalnum() or c == "_" else "_" for c in obj.name)
-            geo_id = f"{safe_id}-mesh"
-            geo_el = ET.SubElement(lib_geos, "geometry", id=geo_id, name=obj.name)
-            mesh_el = ET.SubElement(geo_el, "mesh")
-
-            vcount = len(me.vertices)
-            pos_flat = [0.0] * (vcount * 3)
-            me.vertices.foreach_get("co", pos_flat)
-            pos_src_id = f"{geo_id}-positions"
-            pos_src = ET.SubElement(mesh_el, "source", id=pos_src_id)
-            ET.SubElement(pos_src, "float_array", id=f"{pos_src_id}-array", count=str(len(pos_flat))).text = (
-                " ".join(f"{x:.6f}" for x in pos_flat)
-            )
-            tc = ET.SubElement(pos_src, "technique_common")
-            acc = ET.SubElement(tc, "accessor", source=f"#{pos_src_id}-array", count=str(vcount), stride="3")
-            for param in ("X", "Y", "Z"):
-                ET.SubElement(acc, "param", name=param, type="float")
-
-            lcount = len(me.loops)
-            uv_sets = []
-            for uv_idx, uv_layer in enumerate(me.uv_layers):
-                uv_flat = [0.0] * (lcount * 2)
-                uv_layer.data.foreach_get("uv", uv_flat)
-                uv_src_id = f"{geo_id}-uv{uv_idx}"
-                uv_src = ET.SubElement(mesh_el, "source", id=uv_src_id)
-                ET.SubElement(uv_src, "float_array", id=f"{uv_src_id}-array", count=str(len(uv_flat))).text = (
-                    " ".join(f"{x:.6f}" for x in uv_flat)
-                )
-                utc = ET.SubElement(uv_src, "technique_common")
-                uacc = ET.SubElement(utc, "accessor", source=f"#{uv_src_id}-array", count=str(lcount), stride="2")
-                ET.SubElement(uacc, "param", name="S", type="float")
-                ET.SubElement(uacc, "param", name="T", type="float")
-                uv_sets.append((uv_idx, uv_src_id))
-
-            norm_flat = [0.0] * (lcount * 3)
-            me.loops.foreach_get("normal", norm_flat)
-            norm_src_id = f"{geo_id}-normals"
-            norm_src = ET.SubElement(mesh_el, "source", id=norm_src_id)
-            ET.SubElement(norm_src, "float_array", id=f"{norm_src_id}-array", count=str(len(norm_flat))).text = (
-                " ".join(f"{x:.6f}" for x in norm_flat)
-            )
-            ntc = ET.SubElement(norm_src, "technique_common")
-            nacc = ET.SubElement(ntc, "accessor", source=f"#{norm_src_id}-array", count=str(lcount), stride="3")
-            for param in ("X", "Y", "Z"):
-                ET.SubElement(nacc, "param", name=param, type="float")
-
-            verts_id = f"{geo_id}-vertices"
-            verts_el = ET.SubElement(mesh_el, "vertices", id=verts_id)
-            ET.SubElement(verts_el, "input", semantic="POSITION", source=f"#{pos_src_id}")
-
-            slot_names = [m.name if m else "DefaultMaterial" for m in me.materials] or ["DefaultMaterial"]
-            for mname in slot_names:
-                if mname not in exported_mats:
-                    exported_mats.add(mname)
-                    eff_id = f"{mname}-effect"
-                    ET.SubElement(lib_mats, "material", id=mname, name=mname).append(
-                        ET.Element("instance_effect", url=f"#{eff_id}")
-                    )
-                    eff = ET.SubElement(lib_effs, "effect", id=eff_id)
-                    prof = ET.SubElement(eff, "profile_COMMON")
-                    tech = ET.SubElement(prof, "technique", sid="common")
-                    ET.SubElement(tech, "phong")
-
-            polys_by_slot = {i: [] for i in range(len(slot_names))}
-            for poly in me.polygons:
-                s = poly.material_index if poly.material_index < len(slot_names) else 0
-                polys_by_slot[s].append(poly)
-
-            for slot_idx, mname in enumerate(slot_names):
-                plist = polys_by_slot[slot_idx]
-                if not plist:
-                    continue
-                tri_el = ET.SubElement(mesh_el, "triangles", material=mname, count=str(len(plist)))
-                ET.SubElement(tri_el, "input", semantic="VERTEX", source=f"#{verts_id}", offset="0")
-                ET.SubElement(tri_el, "input", semantic="NORMAL", source=f"#{norm_src_id}", offset="1")
-                for uv_idx, uv_src_id in uv_sets:
-                    ET.SubElement(tri_el, "input", semantic="TEXCOORD", source=f"#{uv_src_id}", offset="2", set=str(uv_idx))
-                p_indices = []
-                for poly in plist:
-                    for li in poly.loop_indices:
-                        v_idx = me.loops[li].vertex_index
-                        if uv_sets:
-                            p_indices.extend((v_idx, li, li))
-                        else:
-                            p_indices.extend((v_idx, li))
-                ET.SubElement(tri_el, "p").text = " ".join(str(x) for x in p_indices)
-
-            node_el = ET.SubElement(vscene, "node", id=safe_id, name=obj.name, type="NODE")
-            mw = obj.matrix_world
-            mat_vals = [mw[r][c] for r in range(4) for c in range(4)]
-            ET.SubElement(node_el, "matrix", sid="transform").text = " ".join(f"{x:.6f}" for x in mat_vals)
-            inst_geo = ET.SubElement(node_el, "instance_geometry", url=f"#{geo_id}", name=obj.name)
-            bind_mat = ET.SubElement(inst_geo, "bind_material")
-            tech_common = ET.SubElement(bind_mat, "technique_common")
-            for mname in slot_names:
-                ET.SubElement(tech_common, "instance_material", symbol=mname, target=f"#{mname}")
-
-            eval_obj.to_mesh_clear()
-
-        scene_el = ET.SubElement(collada, "scene")
-        ET.SubElement(scene_el, "instance_visual_scene", url="#Scene")
-        ET.indent(collada, space="  ")
-        ET.ElementTree(collada).write(self.filepath, encoding="utf-8", xml_declaration=True)
         self.report({"INFO"}, f"Exported {len(objs)} meshes to {self.filepath}")
         return {"FINISHED"}
 
 
 # ---------------------------------------------------------------------------
-# Sidebar Toolkit Operators (Ground Snap, Lighting, Part Prep)
+# Phase 2: main.materials.json (v1.5 PBR) & Starter .jbeam Generators
+# ---------------------------------------------------------------------------
+
+def _find_bsdf_tex_image(bsdf, input_name):
+    inp = bsdf.inputs.get(input_name)
+    if not inp or not inp.is_linked:
+        return None
+    node = inp.links[0].from_node
+    visited = set()
+    while node and node not in visited:
+        visited.add(node)
+        if node.type == "TEX_IMAGE" and node.image:
+            return node.image
+        if node.inputs:
+            linked_in = next((i for i in node.inputs if i.is_linked), None)
+            node = linked_in.links[0].from_node if linked_in else None
+        else:
+            break
+    return None
+
+
+def _bundle_image_to_project(img, out_dir, prefix, copy_textures):
+    if not img:
+        return None
+    src_path = bpy.path.abspath(img.filepath) if img.filepath else ""
+    base_name = os.path.basename(src_path) if src_path else f"{img.name}.png"
+    if not os.path.splitext(base_name)[1]:
+        base_name += ".png"
+    if copy_textures and out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        dst_path = os.path.join(out_dir, base_name)
+        if src_path and os.path.isfile(src_path):
+            if os.path.normpath(src_path) != os.path.normpath(dst_path):
+                shutil.copy2(src_path, dst_path)
+        elif img.has_data:
+            img.filepath_raw = dst_path
+            img.file_format = "PNG"
+            img.save()
+    return f"/vehicles/{prefix}/{base_name}"
+
+
+def _is_light_material_name(mat_name):
+    low = mat_name.lower()
+    return any(
+        k in low
+        for k in ("light", "signal", "brake", "reverse", "lowhigh", "drl", "lamp", "emissive", "screen", "gauge")
+    )
+
+
+def _export_materials_json(objs, out_dir, prefix, copy_textures):
+    used_mats = []
+    seen = set()
+    for obj in objs:
+        if obj.type != "MESH" or not obj.data:
+            continue
+        for mat in obj.data.materials:
+            if mat and mat.name not in seen:
+                seen.add(mat.name)
+                used_mats.append(mat)
+
+    mat_json = {}
+    light_mat_names = []
+    for mat in used_mats:
+        mname = mat.name
+        stage0 = {}
+        stage1 = None
+        if mat.use_nodes and mat.node_tree:
+            bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if bsdf:
+                base_img = _find_bsdf_tex_image(bsdf, "Base Color")
+                norm_img = _find_bsdf_tex_image(bsdf, "Normal")
+                rough_img = _find_bsdf_tex_image(bsdf, "Roughness")
+                metal_img = _find_bsdf_tex_image(bsdf, "Metallic")
+                alpha_img = _find_bsdf_tex_image(bsdf, "Alpha")
+                emis_img = _find_bsdf_tex_image(bsdf, "Emission Color")
+
+                bcol = list(bsdf.inputs["Base Color"].default_value)
+                stage0["baseColorFactor"] = [round(bcol[0], 4), round(bcol[1], 4), round(bcol[2], 4), round(bcol[3], 4)]
+                stage0["roughnessFactor"] = round(float(bsdf.inputs["Roughness"].default_value), 4)
+                stage0["metallicFactor"] = round(float(bsdf.inputs["Metallic"].default_value), 4)
+                if "Coat Weight" in bsdf.inputs:
+                    coat = float(bsdf.inputs["Coat Weight"].default_value)
+                    if coat > 0.01:
+                        stage0["clearCoatFactor"] = round(coat, 4)
+                        stage0["clearCoatRoughnessFactor"] = round(float(bsdf.inputs["Coat Roughness"].default_value), 4)
+
+                if base_img:
+                    rel = _bundle_image_to_project(base_img, out_dir, prefix, copy_textures)
+                    if rel:
+                        stage0["baseColorMap"] = rel
+                if norm_img:
+                    rel = _bundle_image_to_project(norm_img, out_dir, prefix, copy_textures)
+                    if rel:
+                        stage0["normalMap"] = rel
+                if rough_img:
+                    rel = _bundle_image_to_project(rough_img, out_dir, prefix, copy_textures)
+                    if rel:
+                        stage0["roughnessMap"] = rel
+                if metal_img:
+                    rel = _bundle_image_to_project(metal_img, out_dir, prefix, copy_textures)
+                    if rel:
+                        stage0["metallicMap"] = rel
+                if alpha_img:
+                    rel = _bundle_image_to_project(alpha_img, out_dir, prefix, copy_textures)
+                    if rel:
+                        stage0["opacityMap"] = rel
+
+                ecol = list(bsdf.inputs["Emission Color"].default_value) if "Emission Color" in bsdf.inputs else [0, 0, 0, 1]
+                estr = float(bsdf.inputs["Emission Strength"].default_value) if "Emission Strength" in bsdf.inputs else 0.0
+                has_emission = emis_img is not None or (estr > 0.05 and any(c > 0.01 for c in ecol[:3]))
+                if _is_light_material_name(mname) or has_emission:
+                    light_mat_names.append(mname)
+                    stage1 = dict(stage0)
+                    glow_rgb = [round(max(ecol[0], 0.8), 3), round(max(ecol[1], 0.8), 3), round(max(ecol[2], 0.8), 3)]
+                    stage1["emissiveFactor"] = glow_rgb
+                    if emis_img:
+                        erel = _bundle_image_to_project(emis_img, out_dir, prefix, copy_textures)
+                        if erel:
+                            stage1["emissiveMap"] = erel
+                    elif "baseColorMap" in stage0:
+                        stage1["emissiveMap"] = stage0["baseColorMap"]
+
+        stages = [stage0, stage1] if stage1 is not None else [stage0]
+        entry = {
+            "name": mname,
+            "mapTo": mname,
+            "class": "Material",
+            "version": 1.5,
+            "Stages": stages,
+        }
+        if "glass" in mname.lower() or "opacityMap" in stage0:
+            entry["translucent"] = True
+            entry["translucentBlendOp"] = "PreMulAlpha"
+        mat_json[mname] = entry
+
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, "main.materials.json")
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(mat_json, f, indent=2)
+    return out_path, len(mat_json), light_mat_names
+
+
+def _guess_jbeam_node_group(mesh_name, prefix):
+    low = mesh_name.lower()
+    if "door_l" in low:
+        return f"{prefix}_door_L"
+    if "door_r" in low:
+        return f"{prefix}_door_R"
+    if "hood" in low or "bonnet" in low:
+        return f"{prefix}_hood"
+    if "trunk" in low or "tailgate" in low:
+        return f"{prefix}_trunk"
+    if "bumper_f" in low:
+        return f"{prefix}_bumper_F"
+    if "bumper_r" in low:
+        return f"{prefix}_bumper_R"
+    if "fender_l" in low:
+        return f"{prefix}_fender_L"
+    if "fender_r" in low:
+        return f"{prefix}_fender_R"
+    if "headlight_l" in low:
+        return f"{prefix}_headlight_L"
+    if "headlight_r" in low:
+        return f"{prefix}_headlight_R"
+    if "taillight_l" in low:
+        return f"{prefix}_taillight_L"
+    if "taillight_r" in low:
+        return f"{prefix}_taillight_R"
+    if "windshield" in low:
+        return f"{prefix}_windshield"
+    return f"{prefix}_body"
+
+
+def _guess_electrics_from_mat(mat_name):
+    low = mat_name.lower()
+    if "brake" in low and "signal_l" in low:
+        return "brake_signal_L"
+    if "brake" in low and "signal_r" in low:
+        return "brake_signal_R"
+    if ("running" in low or "drl" in low) and "signal_l" in low:
+        return "running_signal_L"
+    if ("running" in low or "drl" in low) and "signal_r" in low:
+        return "running_signal_R"
+    if "signal_l" in low:
+        return "signal_L"
+    if "signal_r" in low:
+        return "signal_R"
+    if "brake" in low:
+        return "brake"
+    if "reverse" in low:
+        return "reverse"
+    if "high" in low:
+        return "highbeam"
+    if "low" in low or "headlight" in low:
+        return "lowhighbeam"
+    if "drl" in low or "running" in low:
+        return "running"
+    return "lowhighbeam"
+
+
+def _export_starter_jbeam(context, exported_meshes, light_mat_names, out_dir, prefix):
+    lines = [
+        "{",
+        f'"{prefix}_generated": {{',
+        '    "information":{',
+        '        "authors":"BeamNG Collada + PBR Toolkit",',
+        f'        "name":"{prefix} Generated Flexbodies, Props & Lights",',
+        "    },",
+        f'    "slotType" : "{prefix}_body",',
+        "",
+        "    // ==========================================================================",
+        "    // FLEXBODIES (Deformable meshes anchored at 0,0,0)",
+        "    // ==========================================================================",
+        '    "flexbodies": [',
+        '         ["mesh", "[group]:", "nonFlexMaterials"],',
+    ]
+    prop_objs = []
+    for obj in exported_meshes:
+        low = obj.name.lower()
+        if any(k in low for k in ("_steer", "pedal", "needle", "shifter")):
+            prop_objs.append(obj)
+            continue
+        if any(k in low for k in ("colmesh", "bounds")):
+            continue
+        ngroup = _guess_jbeam_node_group(obj.name, prefix)
+        lines.append(f'         ["{obj.name}", ["{ngroup}"]],')
+
+    lines.extend([
+        "    ],",
+        "",
+        "    // ==========================================================================",
+        "    // PROPS (Rotating steering wheel, pedals, gauges)",
+        "    // ==========================================================================",
+        '    "props": [',
+        '        ["func", "mesh", "idRef:", "idX:", "idY:", "baseRotation", "rotation", "translation", "min", "max", "offset", "multiplier"],',
+    ])
+    for pobj in prop_objs:
+        loc = pobj.matrix_world.translation
+        func = "steering" if "steer" in pobj.name.lower() else "throttle"
+        min_v, max_v, mult = (-450, 450, 1) if func == "steering" else (0, 1, 1)
+        lines.append(
+            f'        ["{func}", "{pobj.name}", "f1l","f1r","f6l", {{"x":20, "y":0, "z":0}}, {{"x":0, "y":0, "z":1}}, {{"x":0, "y":0, "z":0}}, {min_v}, {max_v}, 0, {mult}], // Pivot at ({loc.x:.3f}, {loc.y:.3f}, {loc.z:.3f})'
+        )
+
+    lines.extend([
+        "    ],",
+        "",
+        "    // ==========================================================================",
+        "    // GLOWMAP (Emissive material switching for lights & screens)",
+        "    // ==========================================================================",
+        '    "glowMap":{',
+    ])
+    for mname in light_mat_names:
+        elec = _guess_electrics_from_mat(mname)
+        lines.append(
+            f'        "{mname}":{{"simpleFunction":{{"{elec}":1.0}}, "off":"{mname}", "on":"{mname}", "on_intense":"{mname}"}},'
+        )
+
+    lines.extend([
+        "    },",
+        "",
+        "    // ==========================================================================",
+        "    // SPOTLIGHTS & GROUND GLOW (Uncomment '//' lines to enable ground projection)",
+        "    // ==========================================================================",
+        '    "props_lights_reference": [',
+        '        ["func", "mesh", "idRef:", "idX:", "idY:", "baseRotation", "rotation", "translation", "min", "max", "offset", "multiplier"],',
+    ])
+    light_helpers = [o for o in context.scene.objects if o.beamng_light.is_beamng_light]
+    for lh in light_helpers:
+        lp = lh.beamng_light
+        pos = lh.matrix_world.translation
+        # Local -Y is forward in Blender vehicle space
+        fwd = (lh.matrix_world.to_3x3() @ Vector((0.0, -1.0, 0.0))).normalized()
+        comment_prefix = "        " if lp.emit_spotlight else "        // "
+        status_note = "ACTIVE" if lp.emit_spotlight else "DISABLED IN BLENDER - uncomment to enable ground glow"
+    
+        if lp.light_function in ("running_signal_L", "running_signal_R", "brake_signal_L", "brake_signal_R"):
+            steady_func = "running" if lp.light_function.startswith("running") else "brake"
+            sig_func = "signal_L" if lp.light_function.endswith("_L") else "signal_R"
+            entries = [
+                (steady_func, lp.light_color, f"{lh.name} (Steady {steady_func})"),
+                (sig_func, lp.signal_color, f"{lh.name} (Signal Override {sig_func})"),
+            ]
+        else:
+            func_name = "lowhighbeam" if lp.light_function in ("lowbeam", "highbeam") else lp.light_function
+            entries = [(func_name, lp.light_color, lh.name)]
+    
+        for fn_name, col_vec, label in entries:
+            r = int(col_vec[0] * 255)
+            g = int(col_vec[1] * 255)
+            b = int(col_vec[2] * 255)
+            lines.append(
+                f'{comment_prefix}["{fn_name}", "{lp.light_type}", "f1l","f1r","f6l", '
+                f'{{"x":0, "y":0, "z":0}}, {{"x":0, "y":0, "z":0}}, {{"x":0, "y":0, "z":0}}, 0, 0, 0, 1, '
+                f'{{"baseTranslation":{{"x":{pos.x:.4f}, "y":{pos.y:.4f}, "z":{pos.z:.4f}}}, '
+                f'"lightRange":{lp.light_range:.1f}, "lightBrightness":{lp.intensity:.2f}, '
+                f'"lightOuterAngle":{lp.outer_angle:.1f}, "lightInnerAngle":{lp.inner_angle:.1f}, '
+                f'"lightColor":{{"r":{r}, "g":{g}, "b":{b}, "a":255}}, '
+                f'"flareScale":0.05}}], // {label} dir=({fwd.x:.2f},{fwd.y:.2f},{fwd.z:.2f}) [{status_note}]'
+            )
+
+    lines.extend([
+        "    ],",
+        "},",
+        "}",
+    ])
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, f"{prefix}_generated.jbeam")
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return out_path, len(light_helpers)
+
+
+# ---------------------------------------------------------------------------
+# Sidebar Toolkit Operators (Ground Snap, Lighting, Part Prep, Light Helpers, Mod Export)
 # ---------------------------------------------------------------------------
 
 class BEAMNG_OT_toggle_ground_plane(bpy.types.Operator):
@@ -1135,6 +1726,61 @@ class BEAMNG_OT_setup_lighting(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class BEAMNG_OT_add_light_helper(bpy.types.Operator):
+    bl_idname = "beamng.add_light_helper"
+    bl_label = "Add Light Helper at 3D Cursor"
+    bl_description = "Spawn a non-exported BeamNG Light Helper at the 3D Cursor for headlight/signal/interior placement"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        settings = context.scene.beamng_settings
+        prefix = settings.vehicle_prefix.strip() or "vehicle"
+        helper_col = _get_or_create_collection(HELPER_COL_NAME, context.scene.collection)
+        idx = 1
+        while f"{prefix}_light_helper_{idx:02d}" in bpy.data.objects:
+            idx += 1
+        hname = f"{prefix}_light_helper_{idx:02d}"
+        ldata = bpy.data.lights.new(hname + "_Data", type="SPOT")
+        ldata.energy = 150.0
+        ldata.color = (1.0, 0.96, 0.90)
+        ldata.spot_size = math.radians(75.0)
+        ldata.spot_blend = 0.45
+        ldata.shadow_soft_size = 0.08
+        lobj = bpy.data.objects.new(hname, ldata)
+        lobj.location = context.scene.cursor.location.copy()
+        # Point -Y forward in Blender vehicle coordinates (+90 deg around X points Spot -Z to -Y)
+        lobj.rotation_euler = (math.radians(90.0), 0.0, 0.0)
+        lobj["beamng_helper"] = True
+        lobj.beamng_light.is_beamng_light = True
+        helper_col.objects.link(lobj)
+        bpy.ops.object.select_all(action="DESELECT")
+        lobj.select_set(True)
+        context.view_layer.objects.active = lobj
+        self.report({"INFO"}, f"Spawned '{hname}' at 3D Cursor (excluded from .dae export)")
+        return {"FINISHED"}
+
+
+class BEAMNG_OT_sync_light_preview(bpy.types.Operator):
+    bl_idname = "beamng.sync_light_preview"
+    bl_label = "Sync Viewport Light Preview"
+    bl_description = "Update the active Light Helper's viewport Spot/Point preview from its BeamNG properties"
+
+    def execute(self, context):
+        obj = context.active_object
+        if obj is None or not obj.beamng_light.is_beamng_light or obj.type != "LIGHT":
+            self.report({"ERROR"}, "Select a BeamNG Light Helper first")
+            return {"CANCELLED"}
+        lp = obj.beamng_light
+        obj.data.type = "SPOT" if lp.light_type == "SPOTLIGHT" else "POINT"
+        obj.data.color = lp.light_color
+        obj.data.energy = (lp.intensity * 40.0) if lp.emit_spotlight else 0.0
+        if obj.data.type == "SPOT":
+            obj.data.spot_size = math.radians(lp.outer_angle)
+            obj.data.spot_blend = max(0.05, min(1.0, 1.0 - (lp.inner_angle / max(lp.outer_angle, 1.0))))
+        self.report({"INFO"}, f"Updated viewport preview for '{obj.name}'")
+        return {"FINISHED"}
+
+
 class BEAMNG_OT_rename_part(bpy.types.Operator):
     bl_idname = "beamng.rename_part"
     bl_label = "Rename Selected Part"
@@ -1148,19 +1794,23 @@ class BEAMNG_OT_rename_part(bpy.types.Operator):
         if obj is None or obj.type != "MESH":
             self.report({"ERROR"}, "Select a mesh object first")
             return {"CANCELLED"}
-
         settings = context.scene.beamng_settings
         prefix = settings.vehicle_prefix.strip() or "vehicle"
         new_name = f"{prefix}{self.suffix}"
         obj.name = new_name
         if obj.data:
             obj.data.name = new_name
-
         root_col = _get_or_create_collection(prefix, context.scene.collection)
         cat_col = _get_or_create_collection(_categorize_part(new_name), root_col)
         _move_obj_to_collection(obj, cat_col)
         self.report({"INFO"}, f"Renamed to '{new_name}' -> {cat_col.name}")
         return {"FINISHED"}
+
+
+def _make_single_user_meshes(objs):
+    for o in objs:
+        if o.type == "MESH" and o.data and o.data.users > 1:
+            o.data = o.data.copy()
 
 
 class BEAMNG_OT_prep_flexbody(bpy.types.Operator):
@@ -1174,7 +1824,7 @@ class BEAMNG_OT_prep_flexbody(bpy.types.Operator):
         if not meshes:
             self.report({"ERROR"}, "Select one or more mesh objects")
             return {"CANCELLED"}
-
+        _make_single_user_meshes(meshes)
         bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
         self.report({"INFO"}, f"Applied All Transforms (0,0,0 origin) on {len(meshes)} flexbody object(s)")
         return {"FINISHED"}
@@ -1191,10 +1841,126 @@ class BEAMNG_OT_prep_prop_pivot(bpy.types.Operator):
         if not meshes:
             self.report({"ERROR"}, "Select a rotating prop mesh first")
             return {"CANCELLED"}
-
+        _make_single_user_meshes(meshes)
         bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
         bpy.ops.object.origin_set(type="ORIGIN_GEOMETRY", center="BOUNDS")
         self.report({"INFO"}, f"Centered pivot origin on {len(meshes)} prop object(s)")
+        return {"FINISHED"}
+
+
+class BEAMNG_OT_generate_colmesh(bpy.types.Operator):
+    bl_idname = "beamng.generate_colmesh"
+    bl_label = "Generate Collision Hull (colmesh)"
+    bl_description = "Create a simplified convex collision mesh (colmesh_1) from selected body meshes"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        meshes = [o for o in context.selected_objects if o.type == "MESH" and not _is_helper_object(o)]
+        if not meshes:
+            self.report({"ERROR"}, "Select one or more body meshes first")
+            return {"CANCELLED"}
+
+        settings = context.scene.beamng_settings
+        prefix = settings.vehicle_prefix.strip() or "vehicle"
+        bm = bmesh.new()
+        depsgraph = context.evaluated_depsgraph_get()
+
+        for obj in meshes:
+            eval_obj = obj.evaluated_get(depsgraph)
+            temp_me = eval_obj.to_mesh()
+            if temp_me is None:
+                continue
+            temp_me.transform(obj.matrix_world)
+            bm.from_mesh(temp_me)
+            eval_obj.to_mesh_clear()
+
+        if not bm.verts:
+            bm.free()
+            self.report({"ERROR"}, "Selected meshes contain no vertices")
+            return {"CANCELLED"}
+
+        bmesh.ops.convex_hull(bm, input=bm.verts[:])
+        bmesh.ops.dissolve_limit(bm, angle_limit=math.radians(8.0), verts=bm.verts[:], edges=bm.edges[:])
+
+        col_me = bpy.data.meshes.new("colmesh_1")
+        bm.to_mesh(col_me)
+        bm.free()
+        col_me.update()
+
+        col_obj = bpy.data.objects.get("colmesh_1")
+        if col_obj is not None:
+            col_obj.data = col_me
+        else:
+            col_obj = bpy.data.objects.new("colmesh_1", col_me)
+
+        col_obj.display_type = "WIRE"
+        root_col = _get_or_create_collection(prefix, context.scene.collection)
+        cat_col = _get_or_create_collection("Collisions", root_col)
+        _move_obj_to_collection(col_obj, cat_col)
+        self.report({"INFO"}, f"Generated simplified convex 'colmesh_1' ({len(col_me.polygons)} faces) in Collisions")
+        return {"FINISHED"}
+
+
+class BEAMNG_OT_validate_vehicle(bpy.types.Operator):
+    bl_idname = "beamng.validate_vehicle"
+    bl_label = "Validate Vehicle for BeamNG"
+    bl_description = "Check visible vehicle meshes for unapplied transforms, non-(0,0,0) flexbody origins, and missing UVs"
+
+    def execute(self, context):
+        objs = [o for o in context.scene.objects if o.type == "MESH" and o.visible_get() and not _is_helper_object(o)]
+        if not objs:
+            self.report({"ERROR"}, "No visible vehicle meshes found")
+            return {"CANCELLED"}
+
+        issues = []
+        for o in objs:
+            low = o.name.lower()
+            if any(k in low for k in ("colmesh", "bounds")):
+                continue
+            is_prop = any(k in low for k in ("_steer", "pedal", "needle", "shifter", "wheel"))
+            if (o.scale - Vector((1.0, 1.0, 1.0))).length > 1e-4:
+                issues.append(f"{o.name}: unapplied scale")
+            if not is_prop and o.location.length > 1e-4:
+                issues.append(f"{o.name}: flexbody origin not at (0,0,0)")
+            if o.data and len(o.data.uv_layers) == 0:
+                issues.append(f"{o.name}: missing UVMap")
+
+        if issues:
+            preview = "; ".join(issues[:4])
+            extra = f" (+{len(issues) - 4} more)" if len(issues) > 4 else ""
+            self.report({"WARNING"}, f"{len(issues)} issue(s) found: {preview}{extra}")
+        else:
+            self.report({"INFO"}, f"All {len(objs)} visible vehicle meshes passed BeamNG checks!")
+        return {"FINISHED"}
+
+
+class BEAMNG_OT_export_full_mod(bpy.types.Operator):
+    bl_idname = "beamng.export_full_mod"
+    bl_label = "Export Full BeamNG Mod (.dae + JSON + .jbeam)"
+    bl_description = "Export .dae, main.materials.json, _generated.jbeam, and textures into Project Base Folder"
+
+    def execute(self, context):
+        settings = context.scene.beamng_settings
+        proj_dir = bpy.path.abspath(settings.project_dir).strip()
+        prefix = settings.vehicle_prefix.strip() or "vehicle"
+        if not proj_dir:
+            self.report({"ERROR"}, "Set 'Project Base Folder' at the top of BeamNG Tools first")
+            return {"CANCELLED"}
+        dae_path = os.path.join(proj_dir, f"{prefix}.dae")
+        exported_meshes = _write_dae_file(context, dae_path, use_selection=False, apply_modifiers=True, triangulate=True)
+        if not exported_meshes:
+            self.report({"ERROR"}, "No visible vehicle meshes to export")
+            return {"CANCELLED"}
+        _, mat_count, light_mats = _export_materials_json(
+            exported_meshes, proj_dir, prefix, settings.copy_textures_on_export
+        )
+        _, light_count = _export_starter_jbeam(
+            context, exported_meshes, light_mats, proj_dir, prefix
+        )
+        self.report(
+            {"INFO"},
+            f"Exported {len(exported_meshes)} meshes, {mat_count} materials, & {light_count} light helpers to {proj_dir}",
+        )
         return {"FINISHED"}
 
 
@@ -1217,12 +1983,37 @@ class BEAMNG_PT_sidebar_panel(bpy.types.Panel):
         box.label(text="Project Setup", icon="FILE_FOLDER")
         box.prop(settings, "project_dir")
         box.prop(settings, "vehicle_prefix")
+        box.prop(settings, "copy_textures_on_export")
 
         box = layout.box()
         box.label(text="Ground & Viewport Lighting", icon="LIGHT_SUN")
         box.operator("beamng.snap_to_ground", icon="TRIA_DOWN_BAR")
         box.operator("beamng.toggle_ground_plane", icon="MESH_PLANE")
         box.operator("beamng.setup_lighting", icon="WORLD")
+
+        box = layout.box()
+        box.label(text="Light & Ground Glow Helpers", icon="LIGHT_SPOT")
+        box.operator("beamng.add_light_helper", icon="ADD")
+        act = context.active_object
+        if act is not None and act.beamng_light.is_beamng_light:
+            lp = act.beamng_light
+            sub = box.box()
+            sub.label(text=f"Selected: {act.name}", icon="LIGHT")
+            sub.prop(lp, "light_function")
+            sub.prop(lp, "emit_spotlight")
+            sub.prop(lp, "light_type")
+            sub.prop(lp, "light_color")
+            if lp.light_function in ("brake_signal_L", "brake_signal_R", "running_signal_L", "running_signal_R"):
+                sub.prop(lp, "signal_color")
+                sub.prop(lp, "preview_signal_state")
+            row = sub.row(align=True)
+            row.prop(lp, "intensity")
+            row.prop(lp, "light_range")
+            if lp.light_type == "SPOTLIGHT":
+                row2 = sub.row(align=True)
+                row2.prop(lp, "inner_angle")
+                row2.prop(lp, "outer_angle")
+            sub.operator("beamng.sync_light_preview", icon="FILE_REFRESH")
 
         box = layout.box()
         box.label(text="Quick Part Renamer", icon="OUTLINER_OB_MESH")
@@ -1253,7 +2044,11 @@ class BEAMNG_PT_sidebar_panel(bpy.types.Panel):
         row = box.row(align=True)
         row.operator("beamng.prep_flexbody", icon="OBJECT_ORIGIN")
         row.operator("beamng.prep_prop_pivot", icon="EMPTY_AXIS")
-        box.operator("export_scene.beamng_collada", text="Export BeamNG .dae", icon="EXPORT")
+        row2 = box.row(align=True)
+        row2.operator("beamng.generate_colmesh", icon="MOD_SOLIDIFY")
+        row2.operator("beamng.validate_vehicle", icon="CHECKMARK")
+        box.operator("export_scene.beamng_collada", text="Export .dae Only", icon="EXPORT")
+        box.operator("beamng.export_full_mod", text="Export Full BeamNG Mod", icon="PACKAGE")
 
 
 # ---------------------------------------------------------------------------
@@ -1271,14 +2066,20 @@ def menu_func_export(self, context):
 CLASSES = (
     BeamNGColladaPreferences,
     BeamNGSceneSettings,
+    BeamNGLightHelperProps,
     IMPORT_OT_beamng_collada,
     EXPORT_OT_beamng_collada,
     BEAMNG_OT_toggle_ground_plane,
     BEAMNG_OT_snap_to_ground,
     BEAMNG_OT_setup_lighting,
+    BEAMNG_OT_add_light_helper,
+    BEAMNG_OT_sync_light_preview,
     BEAMNG_OT_rename_part,
     BEAMNG_OT_prep_flexbody,
     BEAMNG_OT_prep_prop_pivot,
+    BEAMNG_OT_generate_colmesh,
+    BEAMNG_OT_validate_vehicle,
+    BEAMNG_OT_export_full_mod,
     BEAMNG_PT_sidebar_panel,
 )
 
@@ -1287,6 +2088,7 @@ def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.beamng_settings = bpy.props.PointerProperty(type=BeamNGSceneSettings)
+    bpy.types.Object.beamng_light = bpy.props.PointerProperty(type=BeamNGLightHelperProps)
     bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
     bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
 
@@ -1294,6 +2096,7 @@ def register():
 def unregister():
     bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
     bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
+    del bpy.types.Object.beamng_light
     del bpy.types.Scene.beamng_settings
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "beamng_collada_pbr"
-version = "1.0.0"
+version = "1.1.0"
 name = "BeamNG Collada (.dae) + PBR"
 tagline = "Import and export Collada .dae with Collections and BeamNG PBR materials"
 maintainer = "Possumpp"
